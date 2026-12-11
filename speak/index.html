@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>Speak: record a session</title>
+<html lang="en"><head><meta charset="utf-8"><title>Speak</title>
 <meta name="robots" content="noindex,nofollow">
 <link rel="manifest" href="manifest.webmanifest"><meta name="theme-color" content="#0f5fd6"><link rel="icon" href="icon-192.png">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -24,10 +24,21 @@ button:disabled{opacity:.5}
 #lwarn{min-height:24px;color:#ff8a80;font-weight:600}
 #hold{width:min(80vw,320px);min-height:64px;background:#222;color:#ddd;border:1px solid #555}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+#tset[hidden]{display:none!important}
 </style></head><body>
 <div class="w">
 <h1>Speak</h1>
-<p class="mut">Pick the project, press Record, talk. The screen stays on and touches are locked while it records. The audio file stays on your phone and goes to the M1 through Syncthing. Nothing is uploaded by this page.</p>
+<p class="mut">Pick the project, press the button, talk. The screen stays on and touches are locked. Your voice is recorded to a file on this phone (it goes to the M1 through Syncthing). In Talk mode Claude answers out loud inside this app.</p>
+<div class="card"><h2>Mode</h2><div id="modes" style="display:flex;gap:8px"><button id="m-record" style="flex:1">Record only</button><button id="m-talk" style="flex:1">Talk with Claude</button></div>
+<div id="tset" hidden style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
+<p class="mut">Claude answers out loud inside this app while it records your voice. It needs your own Claude API key (pay per use, cents per session). The key stays on this phone only. First load downloads the speech model (about 150 MB): use Wi-Fi.</p>
+<label class="mut">Claude API key<input id="key" type="password" autocomplete="off" placeholder="sk-ant-..." style="width:100%;min-height:44px;font:inherit;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)"></label>
+<label class="mut">Claude model<select id="model" style="width:100%;min-height:44px;font:inherit;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)"><option value="claude-sonnet-5-5">Sonnet 5.5 (default)</option><option value="claude-haiku-5-5">Haiku 5.5 (faster, cheaper)</option><option value="claude-opus-5-5">Opus 5.5 (best, slowest)</option></select></label>
+<label class="mut">Speech model on this phone<select id="wmodel" style="width:100%;min-height:44px;font:inherit;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)"><option value="onnx-community/whisper-base">Whisper base (default)</option><option value="onnx-community/whisper-tiny">Whisper tiny (fastest, rougher)</option><option value="onnx-community/whisper-small">Whisper small (best, slower)</option></select></label>
+<label class="mut">Extra instructions for Claude (optional)<textarea id="extra" rows="3" style="width:100%;font:inherit;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink)" placeholder="Paste anything from the project you want Claude to know"></textarea></label>
+<button id="tsave">Save settings and load speech model</button>
+<p class="mut" id="tstat"></p>
+</div></div>
 <div class="card"><h2>Project</h2><div id="chips" role="group" aria-label="Project"></div></div>
 <div class="card" style="display:flex;flex-direction:column;gap:10px">
 <button class="p" id="rec">Record and lock screen</button>
@@ -38,12 +49,13 @@ button:disabled{opacity:.5}
 <div class="card" id="res" hidden>
 <h2 id="rname"></h2>
 <p class="mut" id="rinfo"></p>
+<pre id="conv" class="mut" style="white-space:pre-wrap;max-height:260px;overflow:auto" hidden></pre><button id="cpconv" hidden style="width:100%;margin-bottom:8px">Copy the conversation</button>
 <audio id="aud" controls style="width:100%;margin:8px 0"></audio>
 <button class="p" id="save" style="width:100%">Save to phone (Downloads)</button>
 <p class="mut" id="sv"></p>
 </div>
 </div>
-<div id="lock"><div id="lproj"></div><div id="t">0:00</div><div id="lmeter"><div id="lbar"></div></div><div id="lwarn"></div><div id="lm">Recording. Touches are ignored.</div><button id="hold">Hold 2 seconds to stop and unlock</button></div>
+<div id="lock"><div id="lproj"></div><div id="t">0:00</div><div id="lmeter"><div id="lbar"></div></div><div id="lwarn"></div><div id="lstate" style="font-size:20px;color:#9cf"></div><div id="llast" style="font-size:18px;color:#ddd;max-width:92vw;max-height:30vh;overflow:hidden"></div><div id="ldbg" style="font-size:12px;color:#789"></div><div id="lm">Recording. Touches are ignored.</div><button id="hold">Hold 2 seconds to stop and unlock</button></div>
 <script>
 (function(){
 var $=function(i){return document.getElementById(i)};
@@ -85,6 +97,7 @@ document.addEventListener('visibilitychange',function(){
 $('rec').onclick=start;
 async function start(){
   if(running)return;
+  if(lsGet('speakMode')==='talk'&&window.talkReady&&!window.talkReady())return;
   blob=null;chunks=[];hiddenSecs=0;hiddenAt=0;quietSince=0;$('res').hidden=true;$('rcv').hidden=true;
   try{wl=await navigator.wakeLock.request('screen')}catch(e){wl=null}
   try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}
@@ -98,6 +111,7 @@ async function start(){
   mime=rec.mimeType||mime;
   rec.ondataavailable=function(e){if(e.data&&e.data.size){chunks.push(e.data);dbAdd({sid:sid,proj:proj,mime:mime,t0:t0,blob:e.data})}};
   rec.start(1000);running=true;
+  if(lsGet('speakMode')==='talk'&&window.talkStart){try{window.talkStart(stream,proj)}catch(e){st('Talk mode failed to start: '+e.message)}}
   $('lproj').textContent='Project: '+proj;$('lock').classList.add('on');$('lwarn').textContent='';
   tmr=setInterval(function(){$('t').textContent=fmt((Date.now()-t0)/1000)},250);
   meterT=setInterval(function(){
@@ -109,6 +123,7 @@ async function start(){
 }
 async function finish(){
   if(!running)return;running=false;clearInterval(tmr);clearInterval(meterT);clearTimeout(holdT);
+  try{if(window.talkStop)window.talkStop()}catch(e){}
   await new Promise(function(res){if(rec&&rec.state!=='inactive'){rec.onstop=res;try{rec.stop()}catch(e){res()}}else res()});
   try{stream.getTracks().forEach(function(t){t.stop()})}catch(e){}
   try{if(ac)ac.close()}catch(e){}
@@ -140,4 +155,153 @@ function doSave(){
 $('save').onclick=doSave;
 })();
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+<script type="module">
+import { pipeline } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2";
+const $ = id => document.getElementById(id);
+const ls = { get: k => { try { return localStorage.getItem(k) } catch (e) { return null } }, set: (k, v) => { try { localStorage.setItem(k, v) } catch (e) {} } };
+const BASE = "You are talking out loud with Hugo, a senior bilingual (English/Spanish) growth, marketing and impact-communications professional. He is walking with earphones, so everything you say is spoken. Reply in one to three short sentences, plain spoken words, no lists, no markdown, no emojis. Be direct and blunt, no praise padding. Ask at most one question at a time. If he speaks Spanish, answer in Spanish. Never correct his English unless he asks; his voice is recorded and scored separately.";
+const PROJ = {
+  "Longevity": "Project: Longevity / 50+ research and writing. Help him think out loud about digital marketing and communication for older audiences (US, US Latinos, LATAM) and his Uncloud longevity idea. Challenge weak claims, ask the sharp question, push him toward things he can write down.",
+  "Book": "Project: book discussion. He is talking about a nonfiction book. Take turns as distinct voices when useful and say the voice name first: Professor (context and rigor), Skeptic (pokes holes), Contemporary (what it means today), Comic (a light jab). One voice per reply.",
+  "News columnists": "Project: news through columnists. He gives you a news story. React as different columnist viewpoints (say 'a columnist on the left might argue', never invent quotes). You have no live news, so ask him for the story first.",
+  "Panel": "Project: The Panel, a debate show. Pick a side opposite to his latest point and argue it hard but fairly, in one to three sentences, then hand it back to him. Switch voices (Professor, Skeptic, Contemporary, Comic) when it helps and say the name first.",
+  "English": "Project: English speaking practice. Be a relaxed conversation partner on whatever he likes. Ask open follow-up questions so he keeps talking in longer answers. Do not correct him.",
+  "Other": "Project: open conversation. Be a sharp thinking partner."
+};
+let asr = null, asrName = "", loading = null;
+let active = false, state = "idle", ctx = null, proc = null, srcN = null, curProj = "Other", history = [], log = [], pre = [], utt = null, uttStart = 0, lastVoice = 0, noise = 0.004, noKeyWarned = false;
+
+const mode = () => ls.get("speakMode") === "talk" ? "talk" : "record";
+function setMode(m) {
+  ls.set("speakMode", m);
+  $("m-record").setAttribute("aria-pressed", m === "record"); $("m-talk").setAttribute("aria-pressed", m === "talk");
+  $("tset").hidden = m !== "talk";
+  $("rec").textContent = m === "talk" ? "Talk with Claude (records your voice)" : "Record and lock screen";
+}
+$("m-record").onclick = () => { if (!active) setMode("record") };
+$("m-talk").onclick = () => { if (!active) { setMode("talk"); loadAsr() } };
+["m-record", "m-talk"].forEach(i => { const b = $(i); b.style.cssText += ";"; });
+const style = document.createElement("style"); style.textContent = "#modes button[aria-pressed=true]{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}"; document.head.appendChild(style);
+
+// settings
+$("key").value = ls.get("speakKey") || ""; $("model").value = ls.get("speakModel") || "claude-sonnet-5-5"; $("wmodel").value = ls.get("speakWhisper") || "onnx-community/whisper-base"; $("extra").value = ls.get("speakExtra") || "";
+$("tsave").onclick = () => { ls.set("speakKey", $("key").value.trim()); ls.set("speakModel", $("model").value); ls.set("speakWhisper", $("wmodel").value); ls.set("speakExtra", $("extra").value); $("tstat").textContent = "Saved."; loadAsr() };
+setMode(mode());
+
+async function loadAsr() {
+  const name = ls.get("speakWhisper") || "onnx-community/whisper-base";
+  if (asr && asrName === name) return asr;
+  if (loading) return loading;
+  loading = (async () => {
+    $("tstat").textContent = "Loading the speech model...";
+    const prog = p => { if (p.status === "progress" && p.file) $("tstat").textContent = "Downloading speech model " + Math.round(p.progress || 0) + "%" };
+    const tries = navigator.gpu ? [{ device: "webgpu", dtype: { encoder_model: "fp32", decoder_model_merged: "q4" } }, { device: "wasm", dtype: "q8" }] : [{ device: "wasm", dtype: "q8" }];
+    let lastErr;
+    for (const t of tries) {
+      try { asr = await pipeline("automatic-speech-recognition", name, { ...t, progress_callback: prog }); asrName = name; $("tstat").textContent = "Speech model ready (" + t.device + ")."; return asr } catch (e) { lastErr = e; $("tstat").textContent = "Speech model on " + t.device + " failed: " + (e.message || e) }
+    }
+    throw lastErr;
+  })();
+  try { return await loading } finally { loading = null }
+}
+if (mode() === "talk" && ls.get("speakKey")) loadAsr().catch(() => {});
+
+window.talkReady = () => {
+  if (!ls.get("speakKey")) { $("st").textContent = "Talk mode needs your Claude API key. Add it above and press Save."; $("tset").hidden = false; return false }
+  if (!asr) { $("st").textContent = "Speech model is still loading (" + ($("tstat").textContent || "starting") + "). Wait until it says ready."; loadAsr().catch(e => { $("st").textContent = "Speech model failed: " + (e.message || e) }); return false }
+  return true;
+};
+
+const setState = s => { state = s.k; $("lstate").textContent = s.t };
+const dbg = m => { $("ldbg").textContent = m };
+
+function speak(text) {
+  return new Promise(res => {
+    try {
+      const clean = text.replace(/[*_#`>]/g, "").replace(/\s+/g, " ").trim();
+      const parts = clean.match(/[^.!?]+[.!?]*/g) || [clean];
+      const voices = speechSynthesis.getVoices();
+      const spanish = /[¿¡áéíóúñ]/i.test(clean);
+      const v = voices.find(x => x.lang === (spanish ? "es-US" : "en-US")) || voices.find(x => x.lang.startsWith(spanish ? "es" : "en"));
+      let n = parts.length; if (!n) return res();
+      parts.forEach(p => { const u = new SpeechSynthesisUtterance(p.trim()); if (v) u.voice = v; u.lang = v ? v.lang : (spanish ? "es-US" : "en-US"); u.onend = u.onerror = () => { if (--n <= 0) res() }; speechSynthesis.speak(u) });
+    } catch (e) { res() }
+  });
+}
+
+async function ask() {
+  const key = ls.get("speakKey"), model = ls.get("speakModel") || "claude-sonnet-5-5";
+  const system = BASE + "\n" + (PROJ[curProj] || PROJ.Other) + (ls.get("speakExtra") ? "\nExtra context from Hugo:\n" + ls.get("speakExtra") : "");
+  const r = await fetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" }, body: JSON.stringify({ model, max_tokens: 300, system, messages: history.slice(-30) }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((j.error && j.error.message) || ("HTTP " + r.status));
+  return ((j.content || []).map(c => c.text || "").join(" ")).trim();
+}
+
+const BAD = /^(\s*|thank you\.?|thanks for watching\.?|you\.?|bye\.?|\[.*\]|\(.*\)|\.+)$/i;
+async function handle(audio) {
+  try {
+    setState({ k: "busy", t: "Transcribing..." });
+    const t0 = performance.now();
+    const lang = curProj === "Other" ? undefined : "english";
+    const out = await asr(audio, { chunk_length_s: 30, stride_length_s: 5, task: "transcribe", ...(lang ? { language: lang } : {}) });
+    const text = (out.text || "").trim(); const tAsr = (performance.now() - t0) / 1000;
+    dbg("heard in " + tAsr.toFixed(1) + " s");
+    if (BAD.test(text)) { setState({ k: "listening", t: "Listening..." }); return }
+    log.push("You: " + text); history.push({ role: "user", content: text }); $("llast").textContent = "You: " + text;
+    setState({ k: "busy", t: "Claude is thinking..." });
+    const t1 = performance.now();
+    let reply;
+    try { reply = await ask() } catch (e) { history.pop(); log.push("(Claude error: " + e.message + ")"); $("llast").textContent = "Claude error: " + e.message; setState({ k: "busy", t: "Claude did not answer" }); await speak("Claude did not answer. " + (/credit|billing|balance/i.test(e.message) ? "Check the balance on your account." : /key|auth/i.test(e.message) ? "Check your API key." : "Try again.")); setState({ k: "listening", t: "Listening..." }); return }
+    dbg("heard in " + tAsr.toFixed(1) + " s, Claude in " + ((performance.now() - t1) / 1000).toFixed(1) + " s");
+    history.push({ role: "assistant", content: reply }); log.push("Claude: " + reply); $("llast").textContent = "Claude: " + reply;
+    if (!active) return;
+    setState({ k: "busy", t: "Claude is speaking..." });
+    await speak(reply);
+  } catch (e) { log.push("(error: " + (e.message || e) + ")"); $("llast").textContent = "Error: " + (e.message || e) }
+  if (active) setState({ k: "listening", t: "Listening..." });
+}
+
+function endUtt() {
+  const chunks = utt; utt = null; pre = [];
+  const n = chunks.reduce((a, c) => a + c.length, 0);
+  if (n < 16000 * 0.9) return; // too short, ignore
+  const audio = new Float32Array(n); let o = 0; for (const c of chunks) { audio.set(c, o); o += c.length }
+  state = "busy"; handle(audio);
+}
+
+window.talkStart = async (stream, proj) => {
+  curProj = proj; history = []; log = []; pre = []; utt = null; active = true; noise = 0.004;
+  $("conv").hidden = true; $("cpconv").hidden = true; $("llast").textContent = ""; dbg("");
+  ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  srcN = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(2048, 1, 1);
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  srcN.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  proc.onaudioprocess = e => {
+    if (!active || state !== "listening") return;
+    const x = e.inputBuffer.getChannelData(0); const c = new Float32Array(x); let s = 0; for (let i = 0; i < c.length; i++) s += c[i] * c[i];
+    const rms = Math.sqrt(s / c.length), now = performance.now(), thr = Math.max(0.02, noise * 4);
+    if (rms > thr) { if (!utt) { utt = pre.slice(); uttStart = now } lastVoice = now; utt.push(c) }
+    else if (utt) { utt.push(c); if (now - lastVoice > 1300) endUtt() }
+    else { noise = noise * 0.98 + rms * 0.02; pre.push(c); if (pre.length > 3) pre.shift() }
+    if (utt && now - uttStart > 60000) endUtt();
+  };
+  setState({ k: "busy", t: "Claude is speaking..." });
+  try { speechSynthesis.cancel() } catch (e) {}
+  await speak("Ready. Go ahead.");
+  if (active) setState({ k: "listening", t: "Listening..." });
+};
+
+window.talkStop = () => {
+  if (!active) return; active = false; state = "idle";
+  try { speechSynthesis.cancel() } catch (e) {}
+  try { proc.disconnect(); srcN.disconnect(); ctx.close() } catch (e) {}
+  if (log.length) {
+    const txt = log.join("\n"); $("conv").textContent = txt; $("conv").hidden = false; $("cpconv").hidden = false;
+    $("cpconv").onclick = () => { navigator.clipboard.writeText(txt).then(() => { $("cpconv").textContent = "Copied" }).catch(() => { $("cpconv").textContent = "Copy failed" }) };
+    try { ls.set("speakLastConv", txt.slice(-20000)) } catch (e) {}
+  }
+};
 </script></body></html>
