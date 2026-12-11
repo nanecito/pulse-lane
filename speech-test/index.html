@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Mic test: record + recognize (throwaway)</title>
+<meta name="robots" content="noindex,nofollow">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:#fff;--ink:#14181c;--mut:#566069;--ok:#0a7a3d;--bad:#b3261e;--line:#cfd6dc;--acc:#0f5fd6;--card:#f4f6f8}
+@media(prefers-color-scheme:dark){:root{--bg:#101316;--ink:#eceff2;--mut:#a3adb6;--ok:#4cd98a;--bad:#ff8a80;--line:#2c343b;--acc:#7aa8ff;--card:#181d21}}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+.w{max-width:620px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+h1{font-size:22px;margin:0}.mut{color:var(--mut);margin:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+button{font:inherit;min-height:48px;padding:10px 16px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+button.p{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}
+button:disabled{opacity:.5}
+label{display:flex;gap:8px;align-items:center}
+#live{min-height:64px;white-space:pre-wrap;overflow-wrap:anywhere}
+#meter{height:10px;background:var(--line);border-radius:5px;overflow:hidden}#bar{height:100%;width:0;background:var(--acc)}
+ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+li b.ok{color:var(--ok)}li b.bad{color:var(--bad)}
+#verdict{font-size:20px;font-weight:700}
+textarea{width:100%;min-height:120px;font:13px/1.4 ui-monospace,monospace;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px}
+#lock{position:fixed;inset:0;z-index:99;background:#000;color:#9aa;display:none;flex-direction:column;align-items:center;justify-content:center;gap:24px;touch-action:none;user-select:none;-webkit-user-select:none;text-align:center;padding:24px}
+#lock.on{display:flex}#lock #t{font-size:56px;color:#ddd}#hold{width:min(80vw,320px);min-height:64px;background:#222;color:#ddd;border:1px solid #555}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style></head><body>
+<div class="w">
+<h1>Mic test: record + recognize</h1>
+<p class="mut">Throwaway test, about 2 minutes. Earphones on. It records your mic and runs speech recognition at the same time, keeps the screen awake, and locks touches while it runs. Nothing is uploaded by this page: the audio stays on your phone.</p>
+<div class="card" style="display:flex;flex-direction:column;gap:10px">
+<label><input type="checkbox" id="srFirst"> Start speech recognition before the recorder (second run only)</label>
+<button class="p" id="go">Start 2-minute test and lock screen</button>
+<p class="mut" id="st">Ready. Say normal sentences for the full 2 minutes, walking or sitting.</p>
+<div id="meter"><div id="bar"></div></div>
+<div id="live" class="mut"></div>
+</div>
+<div class="card" id="res" hidden>
+<div id="verdict"></div>
+<ul id="list"></ul>
+<p class="mut" id="why"></p>
+<audio id="aud" controls style="width:100%;margin-top:10px"></audio>
+<div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap"><button id="save">Save audio file</button><button id="copy">Copy report</button></div>
+<p class="mut" id="sv"></p>
+<textarea id="rep" readonly></textarea>
+</div>
+</div>
+<div id="lock"><div id="t">2:00</div><div id="lm">Recording. Touches are ignored.</div><button id="hold">Hold 2 seconds to stop and unlock</button></div>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)};
+var TOTAL=120,R={},chunks=[],stream,rec,sr,wl,ac,an,tmr,meterT,t0,running=false,earlyStop=false,blob,mime='',finalText='',partial='',srErr=[],srRestarts=0,muteCount=0,unmuteCount=0,hiddenCount=0,lastTick=0,maxGap=0,peakLive=0,holdT=null;
+function st(m){$('st').textContent=m}
+function fmt(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0')}
+document.addEventListener('visibilitychange',function(){if(document.hidden&&running)hiddenCount++});
+['touchstart','touchmove','touchend','click','contextmenu'].forEach(function(ev){$('lock').addEventListener(ev,function(e){if(e.target!==$('hold')){e.preventDefault();e.stopPropagation()}},{passive:false})});
+$('hold').addEventListener('pointerdown',function(){holdT=setTimeout(function(){earlyStop=running;finish()},2000)});
+['pointerup','pointercancel','pointerleave'].forEach(function(ev){$('hold').addEventListener(ev,function(){clearTimeout(holdT)})});
+$('go').onclick=start;
+function startSR(){
+  var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){R.stt='FAIL: speech recognition not available here';return}
+  sr=new SR();sr.continuous=true;sr.interimResults=true;sr.lang='en-US';
+  sr.onresult=function(e){var p='';for(var i=e.resultIndex;i<e.results.length;i++){if(e.results[i].isFinal)finalText+=e.results[i][0].transcript+' ';else p+=e.results[i][0].transcript}partial=p;$('live').textContent=(finalText+p).slice(-300)};
+  sr.onerror=function(e){srErr.push(e.error)};
+  sr.onend=function(){if(running){srRestarts++;try{sr.start()}catch(x){}}};
+  try{sr.start();R.stt='started'}catch(e){R.stt='FAIL: '+(e.name||e)}
+}
+async function start(){
+  if(running)return;
+  chunks=[];finalText='';partial='';srErr=[];srRestarts=0;muteCount=0;unmuteCount=0;hiddenCount=0;maxGap=0;peakLive=0;earlyStop=false;R={};$('res').hidden=true;$('live').textContent='';
+  try{wl=await navigator.wakeLock.request('screen');R.wake='ok'}catch(e){wl=null;R.wake='FAIL: '+((e&&e.name)||e)}
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:true});R.mic='ok'}catch(e){R.mic='FAIL: '+((e&&e.name)||e)+' (this page cannot use the mic)';running=false;report(true);return}
+  stream.getAudioTracks().forEach(function(t){t.onmute=function(){muteCount++};t.onunmute=function(){unmuteCount++}});
+  try{ac=new (window.AudioContext||window.webkitAudioContext)();var src=ac.createMediaStreamSource(stream);an=ac.createAnalyser();an.fftSize=1024;src.connect(an)}catch(e){an=null}
+  var types=['audio/webm;codecs=opus','audio/mp4','audio/webm'];mime=types.filter(function(t){return window.MediaRecorder&&MediaRecorder.isTypeSupported(t)})[0]||'';
+  function startRec(){try{rec=new MediaRecorder(stream,mime?{mimeType:mime}:undefined);rec.ondataavailable=function(e){if(e.data&&e.data.size)chunks.push(e.data)};rec.start(1000);R.rec='ok ('+(rec.mimeType||'default')+')'}catch(e){R.rec='FAIL: '+((e&&e.name)||e)}}
+  running=true;
+  if($('srFirst').checked){startSR();startRec()}else{startRec();startSR()}
+  t0=Date.now();lastTick=t0;$('lock').classList.add('on');$('go').disabled=true;
+  tmr=setInterval(function(){var n=Date.now();maxGap=Math.max(maxGap,n-lastTick);lastTick=n;var left=TOTAL-(n-t0)/1000;$('t').textContent=fmt(left);if(left<=0)finish()},250);
+  meterT=setInterval(function(){if(!an)return;var b=new Float32Array(an.fftSize);an.getFloatTimeDomainData(b);var s=0;for(var i=0;i<b.length;i++)s+=b[i]*b[i];var r=Math.sqrt(s/b.length);peakLive=Math.max(peakLive,r);$('bar').style.width=Math.min(100,r*400)+'%'},200);
+}
+async function finish(){
+  if(!running)return;running=false;clearInterval(tmr);clearInterval(meterT);clearTimeout(holdT);
+  var secs=(Date.now()-t0)/1000;R.secs=secs;
+  try{if(sr)sr.stop()}catch(e){}
+  await new Promise(function(res){if(rec&&rec.state!=='inactive'){rec.onstop=res;try{rec.stop()}catch(e){res()}}else res()});
+  try{stream.getTracks().forEach(function(t){t.stop()})}catch(e){}
+  try{if(wl)wl.release()}catch(e){}
+  try{if(navigator.vibrate)navigator.vibrate([300,100,300])}catch(e){}
+  $('lock').classList.remove('on');$('go').disabled=false;
+  await report(false);
+}
+async function analyse(){
+  var out={size:0,dur:0,peak:0,loud:0};
+  if(!chunks.length)return out;
+  blob=new Blob(chunks,{type:mime||'audio/webm'});out.size=blob.size;
+  $('aud').src=URL.createObjectURL(blob);
+  try{var buf=await blob.arrayBuffer();var d=await (new (window.AudioContext||window.webkitAudioContext)()).decodeAudioData(buf);out.dur=d.duration;var x=d.getChannelData(0),w=Math.floor(d.sampleRate/10),n=0,l=0;for(var i=0;i+w<=x.length;i+=w){var s=0;for(var j=0;j<w;j++)s+=x[i+j]*x[i+j];var r=Math.sqrt(s/w);out.peak=Math.max(out.peak,r);n++;if(r>0.01)l++}out.loud=n?l/n:0}catch(e){out.decodeErr=(e&&e.name)||'decode failed'}
+  return out;
+}
+async function report(micFailed){
+  var a=micFailed?{size:0,dur:0,peak:0,loud:0}:await analyse();
+  var words=(finalText+partial).trim().split(/\s+/).filter(Boolean).length;
+  var items=[
+    ['Screen stayed awake (wake lock)',R.wake==='ok',R.wake],
+    ['Mic opened',R.mic==='ok',R.mic],
+    ['Recorder started',/^ok/.test(R.rec||''),R.rec||'not started'],
+    ['Recorded the full time',!micFailed&&!earlyStop&&a.dur>=TOTAL-10,a.dur?a.dur.toFixed(0)+' s of '+TOTAL+' s'+(earlyStop?' (stopped early)':''):'no audio'],
+    ['File is NOT silent (peak level)',a.peak>0.05,'peak '+a.peak.toFixed(3)+', speech in '+Math.round(a.loud*100)+'% of the file'],
+    ['Speech recognition produced words',words>=15,words+' words'+(srErr.length?'; errors: '+srErr.join(','):'')+'; restarts '+srRestarts],
+    ['Mic never muted by the system',muteCount===0,'mute events '+muteCount],
+    ['Page stayed active (no long freezes)',maxGap<3000&&hiddenCount===0,'longest gap '+Math.round(maxGap)+' ms; hidden '+hiddenCount+' times']
+  ];
+  var ul=$('list');ul.textContent='';var bad=0;
+  items.forEach(function(it){var li=document.createElement('li');var b=document.createElement('b');b.className=it[1]?'ok':'bad';b.textContent=it[1]?'PASS ':'FAIL ';li.appendChild(b);li.appendChild(document.createTextNode(it[0]+': '+it[2]));ul.appendChild(li);if(!it[1])bad++});
+  var go=bad===0;$('verdict').textContent=go?'GO: the recording path works':'NO-GO: '+bad+' check(s) failed';$('verdict').style.color=go?'var(--ok)':'var(--bad)';
+  var why='';
+  if(R.mic&&R.mic!=='ok')why='This page is not allowed to use the mic. Check that Chrome has microphone allowed for this site.';
+  else if(a.peak<=0.005&&words>=15)why='Silent file while recognition heard you: the recognizer took the mic. This is the same clash as Cube ACR. Run once more with the box ticked.';
+  else if(a.peak<=0.005)why='Silent file and no words: nothing reached the mic.';
+  else if(!items[6][1]||!items[7][1])why='The phone interrupted the page while locked. Screen-on-locked is not holding on this phone.';
+  $('why').textContent=why;
+  var lines=['Mic test report '+new Date().toISOString(),'Host: '+location.host,'Verdict: '+(go?'GO':'NO-GO')].concat(items.map(function(it){return (it[1]?'PASS ':'FAIL ')+it[0]+': '+it[2]}));
+  lines.push('Order: '+($('srFirst').checked?'recognizer first':'recorder first'));lines.push('UA: '+navigator.userAgent);
+  $('rep').value=lines.join('\n');$('res').hidden=false;$('sv').textContent='';
+  $('save').disabled=!blob||micFailed;st(go?'Done. Play it back and listen for your voice.':'Done. See the report below.');
+  $('res').scrollIntoView();
+}
+$('save').onclick=function(){
+  if(!blob){$('sv').textContent='No audio to save.';return}
+  var ext=/mp4/.test(mime)?'m4a':'webm';
+  var u=URL.createObjectURL(blob);var a=document.createElement('a');a.href=u;a.download='mic-test.'+ext;document.body.appendChild(a);a.click();a.remove();
+  $('sv').textContent='Saved to your phone Downloads (mic-test.'+ext+').';
+};
+$('copy').onclick=function(){try{navigator.clipboard.writeText($('rep').value).then(function(){$('sv').textContent='Report copied.'},function(){$('rep').select();$('sv').textContent='Select the text and copy it.'})}catch(e){$('rep').select();$('sv').textContent='Select the text and copy it.'}};
+})();
+</script></body></html>
