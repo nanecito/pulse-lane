@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Speak: record a session</title>
+<meta name="robots" content="noindex,nofollow">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:#fff;--ink:#14181c;--mut:#566069;--ok:#0a7a3d;--bad:#b3261e;--line:#cfd6dc;--acc:#0f5fd6;--card:#f4f6f8}
+@media(prefers-color-scheme:dark){:root{--bg:#101316;--ink:#eceff2;--mut:#a3adb6;--ok:#4cd98a;--bad:#ff8a80;--line:#2c343b;--acc:#7aa8ff;--card:#181d21}}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+.w{max-width:620px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 8px}.mut{color:var(--mut);margin:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+button{font:inherit;min-height:48px;padding:10px 16px;border-radius:10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+button.p{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}
+button:disabled{opacity:.5}
+#chips{display:flex;flex-wrap:wrap;gap:8px}
+#chips button[aria-pressed=true]{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}
+#rec{min-height:72px;font-size:20px;width:100%}
+#meter{height:10px;background:var(--line);border-radius:5px;overflow:hidden}#bar{height:100%;width:0;background:var(--acc)}
+.bad{color:var(--bad);font-weight:600}.ok{color:var(--ok)}
+#lock{position:fixed;inset:0;z-index:99;background:#000;color:#9aa;display:none;flex-direction:column;align-items:center;justify-content:center;gap:22px;touch-action:none;user-select:none;-webkit-user-select:none;text-align:center;padding:24px}
+#lock.on{display:flex}#t{font-size:56px;color:#ddd}#lproj{font-size:18px;color:#bbb}
+#lmeter{width:min(80vw,320px);height:8px;background:#222;border-radius:4px;overflow:hidden}#lbar{height:100%;width:0;background:#5a8}
+#lwarn{min-height:24px;color:#ff8a80;font-weight:600}
+#hold{width:min(80vw,320px);min-height:64px;background:#222;color:#ddd;border:1px solid #555}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style></head><body>
+<div class="w">
+<h1>Speak</h1>
+<p class="mut">Pick the project, press Record, talk. The screen stays on and touches are locked while it records. The audio file stays on your phone and goes to the M1 through Syncthing. Nothing is uploaded by this page.</p>
+<div class="card"><h2>Project</h2><div id="chips" role="group" aria-label="Project"></div></div>
+<div class="card" style="display:flex;flex-direction:column;gap:10px">
+<button class="p" id="rec">Record and lock screen</button>
+<p class="mut" id="st">Ready. Earphones on, then press Record.</p>
+<div id="meter"><div id="bar"></div></div>
+</div>
+<div class="card" id="rcv" hidden><h2>Unsaved recording found</h2><p class="mut" id="rcvinfo"></p><button id="rcvbtn">Recover it</button></div>
+<div class="card" id="res" hidden>
+<h2 id="rname"></h2>
+<p class="mut" id="rinfo"></p>
+<audio id="aud" controls style="width:100%;margin:8px 0"></audio>
+<button class="p" id="save" style="width:100%">Save to phone (Downloads)</button>
+<p class="mut" id="sv"></p>
+</div>
+</div>
+<div id="lock"><div id="lproj"></div><div id="t">0:00</div><div id="lmeter"><div id="lbar"></div></div><div id="lwarn"></div><div id="lm">Recording. Touches are ignored.</div><button id="hold">Hold 2 seconds to stop and unlock</button></div>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)};
+var PROJECTS=['Longevity','Book','News columnists','Panel','English','Other'];
+var proj='Panel',stream,rec,wl,ac,an,tmr,meterT,t0,running=false,mime='',chunks=[],sid='',blob=null,fname='',holdT=null,quietSince=0,hiddenSecs=0,hiddenAt=0,db=null;
+function st(m){$('st').textContent=m}
+function fmt(s){s=Math.max(0,Math.floor(s));var h=Math.floor(s/3600),m=Math.floor(s%3600/60);return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(s%60).padStart(2,'0')}
+function lsGet(k){try{return localStorage.getItem(k)}catch(e){return null}}
+function lsSet(k,v){try{localStorage.setItem(k,v)}catch(e){}}
+function slug(s){return s.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')}
+function stamp(d){function p(n){return String(n).padStart(2,'0')}return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'_'+p(d.getHours())+p(d.getMinutes())}
+/* project chips */
+var saved=lsGet('speakProject');if(saved&&PROJECTS.indexOf(saved)>-1)proj=saved;
+PROJECTS.forEach(function(p){var b=document.createElement('button');b.textContent=p;b.setAttribute('aria-pressed',p===proj);b.onclick=function(){if(running)return;proj=p;lsSet('speakProject',p);[].forEach.call($('chips').children,function(c){c.setAttribute('aria-pressed',c.textContent===p)})};$('chips').appendChild(b)});
+/* crash-safe storage: every chunk is kept in IndexedDB so a reload does not lose a recording */
+function openDb(){return new Promise(function(res){try{var r=indexedDB.open('speak',1);r.onupgradeneeded=function(){r.result.createObjectStore('chunks',{autoIncrement:true})};r.onsuccess=function(){res(r.result)};r.onerror=function(){res(null)}}catch(e){res(null)}})}
+function dbAll(){return new Promise(function(res){if(!db)return res([]);try{var q=db.transaction('chunks').objectStore('chunks').getAll();q.onsuccess=function(){res(q.result||[])};q.onerror=function(){res([])}}catch(e){res([])}})}
+function dbAdd(v){if(!db)return;try{db.transaction('chunks','readwrite').objectStore('chunks').add(v)}catch(e){}}
+function dbClear(){return new Promise(function(res){if(!db)return res();try{var t=db.transaction('chunks','readwrite');t.objectStore('chunks').clear();t.oncomplete=res;t.onerror=res}catch(e){res()}})}
+openDb().then(function(d){db=d;return dbAll()}).then(function(all){
+  if(!all.length)return;var last=all[all.length-1].sid;if(lsGet('speakSaved')===last)return;
+  var mine=all.filter(function(x){return x.sid===last});
+  $('rcvinfo').textContent='From '+mine[0].proj+', '+new Date(mine[0].t0).toLocaleString()+' (about '+fmt(mine.length)+' of audio). The page was closed or crashed before you saved it.';
+  $('rcv').hidden=false;
+  $('rcvbtn').onclick=function(){chunks=mine.map(function(x){return x.blob});mime=mine[0].mime;sid=last;fname=stamp(new Date(mine[0].t0))+'_'+slug(mine[0].proj)+'.'+(/mp4/.test(mime)?'m4a':'webm');$('rcv').hidden=true;show()};
+});
+/* lock overlay: ignore touches, hold 2 s to stop */
+['touchstart','touchmove','touchend','click','contextmenu'].forEach(function(ev){$('lock').addEventListener(ev,function(e){if(e.target!==$('hold')){e.preventDefault();e.stopPropagation()}},{passive:false})});
+$('hold').addEventListener('pointerdown',function(){holdT=setTimeout(finish,2000)});
+['pointerup','pointercancel','pointerleave'].forEach(function(ev){$('hold').addEventListener(ev,function(){clearTimeout(holdT)})});
+document.addEventListener('visibilitychange',function(){
+  if(!running)return;
+  if(document.hidden){hiddenAt=Date.now()}
+  else{if(hiddenAt){hiddenSecs+=(Date.now()-hiddenAt)/1000;hiddenAt=0}
+    navigator.wakeLock.request('screen').then(function(l){wl=l}).catch(function(){});
+    if(rec&&rec.state==='paused'){try{rec.resume()}catch(e){}}
+    $('lwarn').textContent='Page was in the background for '+Math.round(hiddenSecs)+' s'}
+});
+$('rec').onclick=start;
+async function start(){
+  if(running)return;
+  blob=null;chunks=[];hiddenSecs=0;hiddenAt=0;quietSince=0;$('res').hidden=true;$('rcv').hidden=true;
+  try{wl=await navigator.wakeLock.request('screen')}catch(e){wl=null}
+  try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}
+  catch(e){st('The mic did not open ('+((e&&e.name)||e)+'). If you are on a voice call with Claude or another recorder is running, end it. Check Chrome has the mic allowed for this site.');return}
+  var types=['audio/webm;codecs=opus','audio/mp4','audio/webm'];mime=types.filter(function(t){return window.MediaRecorder&&MediaRecorder.isTypeSupported(t)})[0]||'';
+  try{ac=new (window.AudioContext||window.webkitAudioContext)();var src=ac.createMediaStreamSource(stream);an=ac.createAnalyser();an.fftSize=1024;src.connect(an)}catch(e){an=null}
+  await dbClear();
+  sid=String(Date.now());t0=Date.now();
+  fname=stamp(new Date(t0))+'_'+slug(proj)+'.'+(/mp4/.test(mime)?'m4a':'webm');
+  try{rec=new MediaRecorder(stream,mime?{mimeType:mime}:undefined)}catch(e){st('The recorder did not start ('+((e&&e.name)||e)+').');try{stream.getTracks().forEach(function(t){t.stop()})}catch(x){}return}
+  mime=rec.mimeType||mime;
+  rec.ondataavailable=function(e){if(e.data&&e.data.size){chunks.push(e.data);dbAdd({sid:sid,proj:proj,mime:mime,t0:t0,blob:e.data})}};
+  rec.start(1000);running=true;
+  $('lproj').textContent='Project: '+proj;$('lock').classList.add('on');$('lwarn').textContent='';
+  tmr=setInterval(function(){$('t').textContent=fmt((Date.now()-t0)/1000)},250);
+  meterT=setInterval(function(){
+    if(!an)return;var b=new Float32Array(an.fftSize);an.getFloatTimeDomainData(b);var s=0;for(var i=0;i<b.length;i+=1)s+=b[i]*b[i];var r=Math.sqrt(s/b.length);
+    var w=Math.min(100,r*400)+'%';$('bar').style.width=w;$('lbar').style.width=w;
+    var now=Date.now();
+    if(r>0.01){quietSince=0;if(!hiddenSecs)$('lwarn').textContent=''}else{if(!quietSince)quietSince=now;if(now-quietSince>15000)$('lwarn').textContent='No sound reaching the mic for '+Math.round((now-quietSince)/1000)+' s'}
+  },200);
+}
+async function finish(){
+  if(!running)return;running=false;clearInterval(tmr);clearInterval(meterT);clearTimeout(holdT);
+  await new Promise(function(res){if(rec&&rec.state!=='inactive'){rec.onstop=res;try{rec.stop()}catch(e){res()}}else res()});
+  try{stream.getTracks().forEach(function(t){t.stop()})}catch(e){}
+  try{if(ac)ac.close()}catch(e){}
+  try{if(wl)wl.release()}catch(e){}
+  try{if(navigator.vibrate)navigator.vibrate([300,100,300])}catch(e){}
+  $('lock').classList.remove('on');$('bar').style.width='0';
+  show(true);
+}
+async function show(auto){
+  if(!chunks.length){st('Nothing was recorded.');return}
+  blob=new Blob(chunks,{type:mime||'audio/webm'});
+  $('aud').src=URL.createObjectURL(blob);
+  $('rname').textContent=fname;
+  var dur='?',peak=0;
+  try{var d=await (new (window.AudioContext||window.webkitAudioContext)()).decodeAudioData(await blob.arrayBuffer());dur=fmt(d.duration);var x=d.getChannelData(0),w=Math.floor(d.sampleRate/10);for(var i=0;i+w<=x.length;i+=w){var s=0;for(var j=0;j<w;j++)s+=x[i+j]*x[i+j];peak=Math.max(peak,Math.sqrt(s/w))}}catch(e){}
+  var sizeMb=(blob.size/1048576).toFixed(1);
+  $('rinfo').textContent='Length '+dur+', '+sizeMb+' MB. '+(peak>0.05?'Your voice is in the file.':'WARNING: the file looks silent. Do not trust it.');
+  $('rinfo').className=peak>0.05?'mut ok':'mut bad';
+  $('res').hidden=false;$('sv').textContent='';st('Stopped. Save the file now.');
+  $('res').scrollIntoView();
+  if(auto)doSave();
+}
+function doSave(){
+  if(!blob)return;
+  var u=URL.createObjectURL(blob);var a=document.createElement('a');a.href=u;a.download=fname;document.body.appendChild(a);a.click();a.remove();
+  lsSet('speakSaved',sid);
+  $('sv').textContent='Sent to Downloads as '+fname+'. If you do not see a download notice, press the button again.';
+}
+$('save').onclick=doSave;
+})();
+</script></body></html>
