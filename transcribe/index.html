@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Transcribe Speak recordings</title>
+<style>
+body{font:16px/1.5 -apple-system,system-ui,sans-serif;max-width:720px;margin:24px auto;padding:0 16px;color:#1a1a1a}
+button,select{font:inherit;padding:10px 16px;margin:4px 6px 4px 0}
+#log{white-space:pre-wrap;background:#f4f4f4;border-radius:8px;padding:12px;min-height:200px;font:13px/1.4 ui-monospace,monospace}
+.ok{color:#0a7a2f}.bad{color:#b00020}
+</style></head><body>
+<h1>Transcribe Speak recordings</h1>
+<p>Runs Whisper inside this browser tab. Audio never leaves this computer (only the model is downloaded the first time). Pick the <b>Speak</b> folder once; keep this tab open and new recordings are transcribed as they arrive. A <code>.txt</code> file is written next to each recording.</p>
+<div>
+<select id="model">
+<option value="onnx-community/whisper-small">Whisper small (default)</option>
+<option value="onnx-community/whisper-base">Whisper base (faster, rougher)</option>
+<option value="onnx-community/whisper-large-v3-turbo">Whisper large-v3-turbo (best, big download)</option>
+</select>
+<select id="lang">
+<option value="english">English</option>
+<option value="spanish">Spanish</option>
+<option value="auto">Auto-detect</option>
+</select>
+</div>
+<div>
+<button id="pick">Choose Speak folder</button>
+<button id="resume" hidden>Reconnect to saved folder</button>
+</div>
+<p id="status">Not started.</p>
+<div id="log"></div>
+<script type="module">
+import { pipeline, env } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2";
+const $ = id => document.getElementById(id);
+const log = (m, c) => { const d = document.createElement('div'); if (c) d.className = c; d.textContent = new Date().toLocaleTimeString() + '  ' + m; $('log').prepend(d); console.log('[transcribe]', m); };
+const setStatus = s => { $('status').textContent = s; document.title = s.slice(0, 60); };
+window.addEventListener('error', e => log('ERROR ' + e.message, 'bad'));
+window.addEventListener('unhandledrejection', e => log('ERROR ' + (e.reason && e.reason.message || e.reason), 'bad'));
+
+// remember the folder between visits
+const idb = () => new Promise((res, rej) => { const r = indexedDB.open('transcribe', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const kvGet = async k => { const db = await idb(); return new Promise(res => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(null); }); };
+const kvSet = async (k, v) => { const db = await idb(); return new Promise(res => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(); }); };
+
+let dir = null, asr = null, asrKey = '', busy = false;
+const failed = new Set();
+
+async function getAsr() {
+  const model = $('model').value;
+  if (asr && asrKey === model) return asr;
+  setStatus('Loading model (first time downloads it)...');
+  log('Loading ' + model);
+  const hasGpu = !!navigator.gpu;
+  const opts = hasGpu
+    ? { device: 'webgpu', dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' } }
+    : { device: 'wasm', dtype: 'q8' };
+  try {
+    asr = await pipeline('automatic-speech-recognition', model, { ...opts, progress_callback: p => { if (p.status === 'progress' && p.file) setStatus('Downloading ' + p.file.split('/').pop() + ' ' + Math.round(p.progress || 0) + '%'); } });
+  } catch (e) {
+    log('GPU load failed (' + e.message + '), trying CPU', 'bad');
+    asr = await pipeline('automatic-speech-recognition', model, { device: 'wasm', dtype: 'q8' });
+  }
+  asrKey = model; log('Model ready (' + (hasGpu ? 'GPU' : 'CPU') + ')', 'ok');
+  return asr;
+}
+
+async function decode(file) {
+  const buf = await file.arrayBuffer();
+  const ctx = new AudioContext();
+  const ab = await ctx.decodeAudioData(buf);
+  await ctx.close();
+  const len = Math.ceil(ab.duration * 16000);
+  const off = new OfflineAudioContext(1, len, 16000);
+  const src = off.createBufferSource(); src.buffer = ab; src.connect(off.destination); src.start();
+  const out = await off.startRendering();
+  return { data: out.getChannelData(0), seconds: ab.duration };
+}
+
+const fmt = t => { t = Math.max(0, Math.round(t)); return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0'); };
+
+async function transcribeOne(fh) {
+  const name = fh.name, base = name.replace(/\.[^.]+$/, '');
+  setStatus('Transcribing ' + name + ' ...');
+  const f = await fh.getFile();
+  const { data, seconds } = await decode(f);
+  const peak = data.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+  log(name + ': ' + fmt(seconds) + ' of audio, peak ' + peak.toFixed(3));
+  if (peak < 0.01) { log(name + ' looks silent, skipping', 'bad'); failed.add(name); return; }
+  const a = await getAsr();
+  const lang = $('lang').value;
+  const t0 = performance.now();
+  const r = await a(data, { chunk_length_s: 30, stride_length_s: 5, return_timestamps: true, task: 'transcribe', ...(lang === 'auto' ? {} : { language: lang }) });
+  const secs = ((performance.now() - t0) / 1000).toFixed(0);
+  let txt = '';
+  for (const c of (r.chunks || [])) txt += '[' + fmt(c.timestamp[0] || 0) + '] ' + c.text.trim() + '\n';
+  const plain = (r.text || '').trim();
+  const body = 'Recording: ' + name + '\nLength: ' + fmt(seconds) + '\nTranscribed: ' + new Date().toISOString() + ' (Whisper ' + asrKey.split('/').pop() + ', local)\n\n' + plain + '\n\n--- with timestamps ---\n' + txt;
+  const out = await dir.getFileHandle(base + '.txt', { create: true });
+  const w = await out.createWritable(); await w.write(body); await w.close();
+  log('Wrote ' + base + '.txt (' + plain.split(/\s+/).filter(Boolean).length + ' words, ' + secs + ' s)', 'ok');
+}
+
+async function scan() {
+  if (busy || !dir) return; busy = true;
+  try {
+    const names = new Map();
+    for await (const [n, h] of dir.entries()) if (h.kind === 'file') names.set(n, h);
+    const todo = [...names.keys()].filter(n => /^20.*\.(webm|m4a|mp4|ogg)$/i.test(n) && !names.has(n.replace(/\.[^.]+$/, '') + '.txt') && !failed.has(n)).sort();
+    if (!todo.length) { setStatus('Watching the Speak folder. Nothing new. (' + new Date().toLocaleTimeString() + ')'); return; }
+    for (const n of todo) {
+      const fh = names.get(n);
+      // skip files still being written by Syncthing: size must be stable
+      const s1 = (await fh.getFile()).size; await new Promise(r => setTimeout(r, 3000)); const s2 = (await fh.getFile()).size;
+      if (s1 !== s2 || s1 === 0) { log(n + ' still arriving, will retry'); continue; }
+      try { await transcribeOne(fh); } catch (e) { failed.add(n); log('FAILED ' + n + ': ' + e.message, 'bad'); }
+    }
+    setStatus('Watching the Speak folder. Done at ' + new Date().toLocaleTimeString());
+  } finally { busy = false; }
+}
+
+async function start(handle) {
+  dir = handle; await kvSet('dir', handle);
+  log('Folder: ' + handle.name, 'ok');
+  await scan(); setInterval(scan, 30000);
+}
+
+$('pick').onclick = async () => { try { start(await window.showDirectoryPicker({ mode: 'readwrite', id: 'speakdir' })); } catch (e) { log('Folder not chosen: ' + e.message, 'bad'); } };
+$('resume').onclick = async () => { const h = await kvGet('dir'); if (h && (await h.requestPermission({ mode: 'readwrite' })) === 'granted') start(h); else log('Could not reconnect; choose the folder again', 'bad'); };
+(async () => { const h = await kvGet('dir'); if (h) { $('resume').hidden = false; $('resume').textContent = 'Reconnect to saved folder (' + h.name + ')'; if ((await h.queryPermission({ mode: 'readwrite' })) === 'granted') start(h); } })();
+window.__transcribe = { scan, status: () => $('status').textContent };
+setStatus('Ready. Choose the Speak folder.');
+</script>
+</body></html>
